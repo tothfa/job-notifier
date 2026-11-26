@@ -39,3 +39,5 @@ htmlcov/
 *.key
 *.p12
 *.pfx
+
+.codex/

@@ -47,6 +47,7 @@ class MindDiakScraper(BaseScraper):
         return None
 
     def fetch_jobs(self) -> List[JobPostingCreate]:
+        self.last_scrape_complete = False
         print(f"[SCRAPER] {self.source_name} letöltése: {self.jobs_url} ...")
         jobs: List[JobPostingCreate] = []
         seen_ids = set()
@@ -119,5 +120,6 @@ class MindDiakScraper(BaseScraper):
                 )
             )
 
+        self.last_scrape_complete = bool(jobs)
         print(f"[SCRAPER OK] {self.source_name}: {len(jobs)} db hirdetés kinyerve.")
         return jobs

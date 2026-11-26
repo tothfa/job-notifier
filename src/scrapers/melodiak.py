@@ -84,6 +84,7 @@ class MeloDiakScraper(BaseScraper):
         )
 
     def fetch_jobs(self) -> List[JobPostingCreate]:
+        self.last_scrape_complete = False
         print(f"[SCRAPER] {self.source_name} API lekérdezése: {self.api_url} ...")
         jobs: List[JobPostingCreate] = []
         seen_urls: set[str] = set()
@@ -117,5 +118,6 @@ class MeloDiakScraper(BaseScraper):
                         f"A Meló-Diák API lapozása túllépte a {self.max_pages} oldalas korlátot."
                     )
 
+        self.last_scrape_complete = True
         print(f"[SCRAPER OK] {self.source_name}: {len(jobs)} db hirdetés kinyerve API-n keresztül.")
         return jobs

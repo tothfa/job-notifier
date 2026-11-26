@@ -55,6 +55,30 @@ def ensure_runtime_schema() -> None:
             ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
         """))
         conn.execute(text("""
+            ALTER TABLE job_postings
+            ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ;
+        """))
+        conn.execute(text("""
+            ALTER TABLE job_postings
+            ADD COLUMN IF NOT EXISTS details_fetched BOOLEAN NOT NULL DEFAULT TRUE;
+        """))
+        conn.execute(text("""
+            ALTER TABLE job_postings
+            ADD COLUMN IF NOT EXISTS enriched_transition BOOLEAN NOT NULL DEFAULT FALSE;
+        """))
+        conn.execute(text("""
+            UPDATE job_postings
+            SET details_fetched = FALSE
+            WHERE details_fetched IS TRUE
+              AND raw_metadata IS NOT NULL
+              AND raw_metadata->>'detail_enriched' = 'false';
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_jobs_source_active_last_seen
+            ON job_postings (source_id, last_seen_at)
+            WHERE is_active = TRUE;
+        """))
+        conn.execute(text("""
             CREATE INDEX IF NOT EXISTS idx_saved_filters_digest_due
             ON saved_filters (summary_time)
             WHERE is_active = TRUE AND delivery_mode = 'daily';
@@ -63,6 +87,26 @@ def ensure_runtime_schema() -> None:
             CREATE INDEX IF NOT EXISTS idx_notification_digest_retry
             ON notification_logs (filter_id, next_attempt_at)
             WHERE status IN ('QUEUED', 'SENDING');
+        """))
+        conn.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_notification_failed_retry
+            ON notification_logs (filter_id)
+            WHERE status = 'FAILED';
+        """))
+        conn.execute(text("""
+            CREATE OR REPLACE VIEW v_source_statistics AS
+            SELECT
+                s.id AS source_id,
+                s.code AS source_code,
+                s.name AS source_name,
+                COUNT(j.id) FILTER (WHERE j.is_active = TRUE) AS active_jobs_count,
+                COUNT(j.id) FILTER (WHERE j.is_active = FALSE) AS expired_jobs_count,
+                ROUND(AVG(j.hourly_wage_min) FILTER (WHERE j.is_active = TRUE AND j.hourly_wage_min IS NOT NULL))::INT AS avg_hourly_wage,
+                s.last_scraped_at
+            FROM sources s
+            LEFT JOIN job_postings j ON j.source_id = s.id
+            GROUP BY s.id, s.code, s.name, s.last_scraped_at
+            ORDER BY s.id;
         """))
 
 
@@ -350,6 +394,18 @@ def claim_digest_notifications(
                 "job_id": row["job_id"],
             })
 
+        conn.execute(text("""
+            UPDATE notification_logs nl
+            SET status = 'SKIPPED',
+                next_attempt_at = NULL,
+                error_message = 'Job posting expired before delivery.'
+            FROM job_postings j
+            WHERE nl.job_id = j.id
+              AND nl.filter_id = :filter_id
+              AND nl.status = 'QUEUED'
+              AND j.is_active = FALSE;
+        """), {"filter_id": filter_id})
+
         rows = conn.execute(text("""
             SELECT nl.job_id, nl.attempt_count, j.external_id, j.title, j.category, j.city,
                    j.is_remote, j.hourly_wage_min, j.hourly_wage_max, j.wage_raw_text,
@@ -362,6 +418,7 @@ def claim_digest_notifications(
               AND nl.status = 'QUEUED'
               AND (nl.next_attempt_at IS NULL OR nl.next_attempt_at <= :now)
               AND f.is_active = TRUE AND f.delivery_mode = 'daily'
+              AND j.is_active = TRUE
             ORDER BY j.first_seen_at, j.id
             FOR UPDATE OF nl;
         """), {"filter_id": filter_id, "now": current}).mappings().all()
@@ -567,7 +624,8 @@ def ensure_source_exists(code: str, name: str, base_url: str) -> int:
 def save_scraped_jobs(source_id: int, jobs: list[JobPostingCreate]) -> list[tuple[int, JobPostingCreate]]:
     """
     Elmenti a begyűjtött munkákat (Upsert).
-    Visszaadja a frissen beszúrt új munkák listáját (Adatbázis ID, JobPostingCreate objektum).
+    Visszaadja a frissen beszúrt vagy először részletoldallal gazdagított munkák
+    listáját (Adatbázis ID, JobPostingCreate objektum).
     """
     if not jobs:
         return []
@@ -576,26 +634,65 @@ def save_scraped_jobs(source_id: int, jobs: list[JobPostingCreate]) -> list[tupl
         INSERT INTO job_postings (
             source_id, external_id, fingerprint, title, category, city,
             is_remote, hourly_wage_min, hourly_wage_max, wage_raw_text,
-            description, url, raw_metadata, last_seen_at
+            description, url, raw_metadata, details_fetched, last_seen_at
         ) VALUES (
             :source_id, :external_id, :fingerprint, :title, :category, :city,
             :is_remote, :hourly_wage_min, :hourly_wage_max, :wage_raw_text,
-            :description, :url, CAST(:raw_metadata AS jsonb), CURRENT_TIMESTAMP
+            :description, :url, CAST(:raw_metadata AS jsonb), :details_fetched, CURRENT_TIMESTAMP
         )
         ON CONFLICT (fingerprint) DO UPDATE SET
-            title = EXCLUDED.title,
-            category = EXCLUDED.category,
-            city = EXCLUDED.city,
-            is_remote = EXCLUDED.is_remote,
-            hourly_wage_min = EXCLUDED.hourly_wage_min,
-            hourly_wage_max = EXCLUDED.hourly_wage_max,
-            wage_raw_text = EXCLUDED.wage_raw_text,
-            description = EXCLUDED.description,
+            title = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.title
+                ELSE EXCLUDED.title
+            END,
+            category = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.category
+                ELSE EXCLUDED.category
+            END,
+            city = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.city
+                ELSE EXCLUDED.city
+            END,
+            is_remote = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.is_remote
+                ELSE EXCLUDED.is_remote
+            END,
+            hourly_wage_min = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.hourly_wage_min
+                ELSE EXCLUDED.hourly_wage_min
+            END,
+            hourly_wage_max = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.hourly_wage_max
+                ELSE EXCLUDED.hourly_wage_max
+            END,
+            wage_raw_text = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.wage_raw_text
+                ELSE EXCLUDED.wage_raw_text
+            END,
+            description = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.description
+                ELSE EXCLUDED.description
+            END,
             url = EXCLUDED.url,
-            raw_metadata = EXCLUDED.raw_metadata,
+            raw_metadata = CASE
+                WHEN job_postings.details_fetched AND NOT EXCLUDED.details_fetched
+                THEN job_postings.raw_metadata
+                ELSE EXCLUDED.raw_metadata
+            END,
+            enriched_transition = (NOT job_postings.details_fetched AND EXCLUDED.details_fetched),
+            details_fetched = job_postings.details_fetched OR EXCLUDED.details_fetched,
             last_seen_at = CURRENT_TIMESTAMP,
-            is_active = TRUE
-        RETURNING id, (xmax = 0) AS is_new;
+            is_active = TRUE,
+            deactivated_at = NULL
+        RETURNING id, (xmax = 0) AS is_new, enriched_transition AS newly_enriched;
     """)
 
     update_source_query = text("""
@@ -619,12 +716,92 @@ def save_scraped_jobs(source_id: int, jobs: list[JobPostingCreate]) -> list[tupl
                 "wage_raw_text": job.wage_raw_text,
                 "description": job.description,
                 "url": job.url,
-                "raw_metadata": json.dumps(job.raw_metadata, ensure_ascii=False)
+                "raw_metadata": json.dumps(job.raw_metadata, ensure_ascii=False),
+                "details_fetched": job.details_fetched,
             }
             row = conn.execute(upsert_query, params).mappings().one()
-            if row["is_new"]:
+            if row["is_new"] or row["newly_enriched"]:
                 new_jobs_with_ids.append((row["id"], job))
 
         conn.execute(update_source_query, {"source_id": source_id})
 
     return new_jobs_with_ids
+
+
+def deactivate_stale_jobs(
+    source_id: int,
+    grace_minutes: int = 120,
+    now: datetime | None = None,
+    scraped_active_count: int | None = None,
+) -> int:
+    """
+    Inaktiválja az adott forráshoz tartozó azon hirdetéseket, amelyeket a megadott
+    türelmi időn (alapértelmezetten 120 perc) túl nem látott a scraper, és
+    SKIPPED státuszra állítja a hozzájuk tartozó függő értesítéseket.
+    """
+    current = now or datetime.now(timezone.utc)
+    cutoff = current - timedelta(minutes=grace_minutes)
+    with engine.begin() as conn:
+        if scraped_active_count is not None:
+            active_count = conn.execute(text("""
+                SELECT COUNT(*) FROM job_postings
+                WHERE source_id = :source_id AND is_active = TRUE;
+            """), {"source_id": source_id}).scalar_one()
+            if active_count >= 5 and scraped_active_count < active_count * 0.5:
+                logger.warning(
+                    "Arány-védelem: az elavult hirdetések inaktiválása kihagyva "
+                    "(source_id=%s, scraped_active_count=%s, active_count=%s).",
+                    source_id,
+                    scraped_active_count,
+                    active_count,
+                )
+                return 0
+
+        deactivated_ids = conn.execute(text("""
+            UPDATE job_postings
+            SET is_active = FALSE,
+                deactivated_at = :now
+            WHERE source_id = :source_id
+              AND is_active = TRUE
+              AND last_seen_at < :cutoff
+            RETURNING id;
+        """), {
+            "source_id": source_id,
+            "now": current,
+            "cutoff": cutoff,
+        }).scalars().all()
+
+        if deactivated_ids:
+            conn.execute(text("""
+                UPDATE notification_logs
+                SET status = 'SKIPPED',
+                    next_attempt_at = NULL,
+                    error_message = 'Job posting expired before delivery.'
+                WHERE job_id = ANY(:job_ids)
+                  AND status IN ('QUEUED', 'FAILED');
+            """), {"job_ids": list(deactivated_ids)})
+
+    return len(deactivated_ids)
+
+
+def cleanup_expired_jobs(
+    retention_days: int = 90,
+    now: datetime | None = None,
+) -> int:
+    """
+    Véglegesen törli a megadott megőrzési időn (alapértelmezetten 90 nap) túl
+    inaktivált álláshirdetéseket (és ON DELETE CASCADE-dal a régi naplóikat).
+    """
+    current = now or datetime.now(timezone.utc)
+    cutoff = current - timedelta(days=retention_days)
+    with engine.begin() as conn:
+        result = conn.execute(text("""
+            DELETE FROM job_postings
+            WHERE is_active = FALSE
+              AND COALESCE(deactivated_at, last_seen_at) < :cutoff
+              AND NOT EXISTS (
+                  SELECT 1 FROM notification_logs nl
+                  WHERE nl.job_id = job_postings.id AND nl.status = 'SENDING'
+              );
+        """), {"cutoff": cutoff})
+    return result.rowcount or 0

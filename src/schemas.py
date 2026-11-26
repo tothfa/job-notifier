@@ -16,6 +16,7 @@ class JobPostingCreate(BaseModel):
     description: Optional[str] = None
     url: str
     raw_metadata: Dict[str, Any] = Field(default_factory=dict)
+    details_fetched: bool = True
 
     @computed_field
     @property

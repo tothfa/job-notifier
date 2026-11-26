@@ -1,6 +1,13 @@
+import os
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
+
+
+def _resolve_env_file() -> str | None:
+    env_file = os.environ.get("ENV_FILE", ".env").strip()
+    return env_file or None
+
 
 class Settings(BaseSettings):
     db_user: str
@@ -23,7 +30,7 @@ class Settings(BaseSettings):
             database=self.db_name,
         )
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=_resolve_env_file(), extra="ignore")
 
 
 settings = Settings()

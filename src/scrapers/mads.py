@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import time
 from typing import Any, List
@@ -10,6 +11,8 @@ from scrapers.base import BaseScraper
 from schemas import JobPostingCreate
 from services.normalizer import JobNormalizer
 
+logger = logging.getLogger("JobNotifier.Scrapers.Mads")
+
 
 class MadsScraper(BaseScraper):
     source_code = "mads"
@@ -18,6 +21,46 @@ class MadsScraper(BaseScraper):
     jobs_url = "https://mads.hu/munkak/diak"
     max_pages = 100
     request_delay_seconds = 0.2
+
+    _LISTING_STRUCTURE_SELECTORS = (
+        "form[action*='/munkak/diak']",
+        "[data-job-list]",
+        "[class*='job-list']",
+        "[class*='jobs-list']",
+        "[class*='munka-list']",
+        "[class*='munkak-list']",
+        "[class*='no-result']",
+        "[class*='empty-result']",
+        "[class*='empty-state']",
+        "ul.pagination",
+        "nav[aria-label*='lapoz' i]",
+    )
+    _EMPTY_RESULT_MARKERS = (
+        "nincs találat",
+        "jelenleg nincs elérhető",
+        "jelenleg nincs aktív",
+        "nem található diákmunka",
+        "nincs aktív diákmunka",
+        "nincs megjeleníthető",
+    )
+
+    @staticmethod
+    def _has_expected_listing_structure(soup: BeautifulSoup) -> bool:
+        if BaseScraper.has_maintenance_or_error_text(soup):
+            return False
+        if any(soup.select_one(selector) is not None for selector in MadsScraper._LISTING_STRUCTURE_SELECTORS):
+            return True
+        has_mads_marker = (
+            soup.select_one(
+                "a[href*='/munkak/diak'], form[action*='/munkak/diak'], link[href*='/munkak/diak']"
+            )
+            is not None
+        )
+        if has_mads_marker:
+            page_text = BaseScraper.extract_visible_text(soup).lower()
+            if any(marker in page_text for marker in MadsScraper._EMPTY_RESULT_MARKERS):
+                return True
+        return False
 
     @staticmethod
     def _job_posting_data(soup: BeautifulSoup) -> tuple[dict[str, Any] | None, str | None]:
@@ -142,11 +185,13 @@ class MadsScraper(BaseScraper):
         return wage_text, city, posting_description or None, is_remote
 
     def fetch_jobs(self) -> List[JobPostingCreate]:
+        self.last_scrape_complete = False
         print(f"[SCRAPER] {self.source_name} letöltése: {self.jobs_url} ...")
         jobs: List[JobPostingCreate] = []
         seen_ids: set[str] = set()
         visited_pages: set[str] = set()
         current_url: str | None = self.jobs_url
+        had_errors = False
         job_link_pattern = re.compile(
             r"^/munkak/diak/([^/]+)/([a-z0-9-]+-(\d+))/?$",
             re.IGNORECASE,
@@ -166,11 +211,13 @@ class MadsScraper(BaseScraper):
                 response.raise_for_status()
                 soup = BeautifulSoup(response.text, "lxml")
 
+                page_job_links = 0
                 for link in soup.find_all("a", href=True):
                     href = link["href"].strip()
                     match = job_link_pattern.match(href)
                     if not match:
                         continue
+                    page_job_links += 1
 
                     category = match.group(1).replace("-", " ").title()
                     slug = match.group(2)
@@ -247,6 +294,23 @@ class MadsScraper(BaseScraper):
                         )
                     )
 
+                if page_job_links == 0:
+                    if not self._has_expected_listing_structure(soup):
+                        had_errors = True
+                        logger.warning(
+                            "Váratlan MADS oldal struktúra (0 álláslink, %s. oldal: %s).",
+                            page_number,
+                            current_url,
+                        )
+                        break
+                elif BaseScraper.has_alert_or_error_banner(soup):
+                    had_errors = True
+                    logger.warning(
+                        "Részleges betöltési vagy hibaüzenet banner a MADS %s. oldalán (%s).",
+                        page_number,
+                        current_url,
+                    )
+
                 current_url = self._get_next_page_url(soup, current_url)
             else:
                 if current_url is not None:
@@ -254,5 +318,7 @@ class MadsScraper(BaseScraper):
                         f"A MADS lapozása túllépte a {self.max_pages} oldalas korlátot."
                     )
 
+        if not had_errors:
+            self.last_scrape_complete = True
         print(f"[SCRAPER OK] {self.source_name}: {len(jobs)} db hirdetés kinyerve.")
         return jobs

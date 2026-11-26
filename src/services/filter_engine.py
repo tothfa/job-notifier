@@ -3,12 +3,12 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from config import settings
 from database import (
     claim_digest_notifications,
     digest_filter_lock,
+    engine,
     get_active_filter,
     get_due_daily_filters,
     has_pending_digest_notifications,
@@ -20,7 +20,6 @@ from database import (
 from schemas import JobPostingCreate
 from services.notifier import TelegramNotifier
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
 TIMEZONE = ZoneInfo("Europe/Budapest")
 logger = logging.getLogger("JobNotifier.FilterEngine")
 
@@ -128,7 +127,8 @@ class FilterEngine:
         """Újraküldi a korábbi ciklusokban sikertelen, továbbra is illeszkedő értesítéseket."""
         filters_by_id = {f["id"]: f for f in filters}
         query = text("""
-            SELECT nl.job_id, nl.filter_id, j.external_id, j.title, j.category, j.city,
+            SELECT nl.job_id, nl.filter_id, j.is_active AS job_is_active,
+                   j.external_id, j.title, j.category, j.city,
                    j.is_remote, j.hourly_wage_min, j.hourly_wage_max, j.wage_raw_text,
                    j.description, j.url, j.raw_metadata, s.code AS source_code
             FROM notification_logs nl
@@ -143,6 +143,14 @@ class FilterEngine:
         for row in failed_notifications:
             filter_data = filters_by_id.get(row["filter_id"])
             if filter_data is None:
+                continue
+            if not row["job_is_active"]:
+                self._log_notification(
+                    row["job_id"],
+                    row["filter_id"],
+                    status="SKIPPED",
+                    error="Job posting expired before delivery.",
+                )
                 continue
             if filter_data.get("delivery_mode", "instant") != "instant":
                 continue

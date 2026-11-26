@@ -28,10 +28,13 @@ CREATE TABLE job_postings (
     description TEXT,
     url TEXT NOT NULL,
     raw_metadata JSONB DEFAULT '{}'::jsonb, -- Egyéb specifikus adatoknak
+    details_fetched BOOLEAN NOT NULL DEFAULT TRUE,
+    enriched_transition BOOLEAN NOT NULL DEFAULT FALSE,
     
     is_active BOOLEAN DEFAULT TRUE,
     first_seen_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     last_seen_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    deactivated_at TIMESTAMPTZ,
     
     UNIQUE (source_id, external_id)
 );
@@ -84,7 +87,26 @@ CREATE INDEX idx_jobs_city ON job_postings(city);
 CREATE INDEX idx_jobs_wage ON job_postings(hourly_wage_min);
 CREATE INDEX idx_jobs_first_seen ON job_postings(first_seen_at DESC);
 CREATE INDEX idx_jobs_active ON job_postings(is_active) WHERE is_active = TRUE;
+CREATE INDEX idx_jobs_source_active_last_seen ON job_postings(source_id, last_seen_at)
+    WHERE is_active = TRUE;
 CREATE INDEX idx_saved_filters_digest_due ON saved_filters(summary_time)
     WHERE is_active = TRUE AND delivery_mode = 'daily';
 CREATE INDEX idx_notification_digest_retry ON notification_logs(filter_id, next_attempt_at)
     WHERE status IN ('QUEUED', 'SENDING');
+CREATE INDEX idx_notification_failed_retry ON notification_logs(filter_id)
+    WHERE status = 'FAILED';
+
+-- Statisztikai nézet (Adminer / elemzés számára)
+CREATE OR REPLACE VIEW v_source_statistics AS
+SELECT
+    s.id AS source_id,
+    s.code AS source_code,
+    s.name AS source_name,
+    COUNT(j.id) FILTER (WHERE j.is_active = TRUE) AS active_jobs_count,
+    COUNT(j.id) FILTER (WHERE j.is_active = FALSE) AS expired_jobs_count,
+    ROUND(AVG(j.hourly_wage_min) FILTER (WHERE j.is_active = TRUE AND j.hourly_wage_min IS NOT NULL))::INT AS avg_hourly_wage,
+    s.last_scraped_at
+FROM sources s
+LEFT JOIN job_postings j ON j.source_id = s.id
+GROUP BY s.id, s.code, s.name, s.last_scraped_at
+ORDER BY s.id;

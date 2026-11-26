@@ -1,3 +1,4 @@
+import logging
 import re
 from typing import List, Set
 from urllib.parse import urljoin, urlsplit
@@ -7,6 +8,8 @@ from bs4 import BeautifulSoup, Tag
 from scrapers.base import BaseScraper
 from schemas import JobPostingCreate
 from services.normalizer import JobNormalizer
+
+logger = logging.getLogger("JobNotifier.Scrapers.Schonherz")
 
 
 class SchonherzScraper(BaseScraper):
@@ -18,6 +21,38 @@ class SchonherzScraper(BaseScraper):
         ("debrecen", "Debrecen"),
         ("budapest", "Budapest"),
     ]
+
+    _CATEGORY_STRUCTURE_SELECTORS = (
+        "[class*='job-list']",
+        "[class*='jobs-list']",
+        "#job-list",
+        "#jobs-list",
+        "[data-job-list]",
+        "[class*='no-result']",
+        "[class*='empty-result']",
+        "[class*='empty-state']",
+        "[class*='job-empty']",
+    )
+    _EMPTY_RESULT_MARKERS = (
+        "nincs találat",
+        "jelenleg nincs elérhető",
+        "jelenleg nincs aktív",
+        "nem található diákmunka",
+        "nincs aktív diákmunka",
+        "nincs megjeleníthető",
+    )
+
+    @staticmethod
+    def _has_expected_category_structure(soup: BeautifulSoup) -> bool:
+        if BaseScraper.has_maintenance_or_error_text(soup):
+            return False
+        if any(
+            soup.select_one(selector) is not None
+            for selector in SchonherzScraper._CATEGORY_STRUCTURE_SELECTORS
+        ):
+            return True
+        page_text = BaseScraper.extract_visible_text(soup).lower()
+        return any(marker in page_text for marker in SchonherzScraper._EMPTY_RESULT_MARKERS)
 
     def _get_category_urls(self, client, city_slug: str) -> Set[str]:
         city_url = f"{self.base_url}/diakmunkak/{city_slug}"
@@ -39,7 +74,7 @@ class SchonherzScraper(BaseScraper):
 
     def _parse_category_page(
         self, html_text: str, city_name: str, category_url: str, seen_ids: Set[str]
-    ) -> List[JobPostingCreate]:
+    ) -> tuple[List[JobPostingCreate], bool]:
         soup = BeautifulSoup(html_text, "lxml")
         category_slug = category_url.rstrip("/").split("/")[-1]
         category_name = category_slug.replace("-", " ").title()
@@ -56,6 +91,15 @@ class SchonherzScraper(BaseScraper):
             match = job_pattern.match(rel_href)
             if match:
                 links_by_id.setdefault(match.group(1), []).append(link)
+
+        if not links_by_id:
+            if not self._has_expected_category_structure(soup):
+                raise ValueError(
+                    f"Váratlan Schönherz kategória oldal struktúra ({category_url})."
+                )
+            return [], False
+
+        has_error_banner = BaseScraper.has_alert_or_error_banner(soup)
 
         jobs: List[JobPostingCreate] = []
         for job_id, links in links_by_id.items():
@@ -125,35 +169,60 @@ class SchonherzScraper(BaseScraper):
                 )
             )
 
-        return jobs
+        return jobs, has_error_banner
 
     def fetch_jobs(self) -> List[JobPostingCreate]:
+        self.last_scrape_complete = False
         print(f"[SCRAPER] {self.source_name} bejárása indul...")
         all_jobs: List[JobPostingCreate] = []
         seen_ids: Set[str] = set()
+        had_errors = False
 
         with self.get_http_client() as client:
             for city_slug, city_name in self.TARGET_CITIES:
                 try:
                     category_urls = self._get_category_urls(client, city_slug)
                 except Exception as exc:
+                    had_errors = True
+                    logger.warning(
+                        "Schönherz város oldal nem érhető el (%s): %s", city_slug, exc
+                    )
                     print(f"[SCHÖNHERZ HIBA] Város oldal nem érhető el ({city_slug}): {exc}")
+                    continue
+
+                if not category_urls:
+                    had_errors = True
+                    logger.warning(
+                        "Schönherz város oldal nem tartalmazott kategória linket (%s).",
+                        city_slug,
+                    )
                     continue
 
                 for category_url in sorted(category_urls):
                     try:
                         response = client.get(category_url)
                         response.raise_for_status()
-                        all_jobs.extend(
-                            self._parse_category_page(
-                                response.text,
-                                city_name,
-                                category_url,
-                                seen_ids,
-                            )
+                        category_jobs, has_error_banner = self._parse_category_page(
+                            response.text,
+                            city_name,
+                            category_url,
+                            seen_ids,
                         )
+                        all_jobs.extend(category_jobs)
+                        if has_error_banner:
+                            had_errors = True
+                            logger.warning(
+                                "Részleges betöltési vagy hibaüzenet banner a Schönherz kategória oldalon (%s).",
+                                category_url,
+                            )
                     except Exception as exc:
+                        had_errors = True
+                        logger.warning(
+                            "Schönherz kategória oldal hiba (%s): %s", category_url, exc
+                        )
                         print(f"[SCHÖNHERZ HIBA] ({category_url}): {exc}")
 
+        if not had_errors:
+            self.last_scrape_complete = True
         print(f"[SCRAPER OK] {self.source_name}: {len(all_jobs)} db hirdetés kinyerve.")
         return all_jobs

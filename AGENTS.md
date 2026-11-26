@@ -21,9 +21,9 @@
 - `sql/init.sql`: Fresh-volume DDL (tables `sources`, `job_postings`, `saved_filters`, `notification_logs`, `bot_state`, indexes, and view `v_source_statistics`).
 - `docker/Dockerfile`, `docker-compose.yml`: Non-root (`appuser`, UID 10001) container build and Compose stack.
 - `.github/workflows/ci.yml`, `VERSION`, `README.md`, `.env.example`: CI workflow, release version (`0.x.y`), docs, env template.
-- Local/untracked files outside production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (git-ignored tooling), `tests/` (- `requirements-dev.txt`, `pyproject.toml`: Developer test dependencies (`pytest`) and test configuration (`pythonpath = [“src”]`).
-- `tests/`: Committed `pytest` unit and behavioural test suite (`conftest.py`, `test_*.py`, `fixtures/`).
-- Local/untracked files outside the production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (tools ignored by Git)).
+- `requirements-dev.txt`, `pyproject.toml`: Developer test dependencies (`pytest`) and test configuration (`pythonpath = ["src"]`, `testpaths = ["tests"]`).
+- `tests/`: Offline `pytest` unit and behavioral test suite (`conftest.py`, `test_*.py`, `fixtures/`).
+- Local/untracked/git-ignored files outside the production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (git-ignored tooling).
 
 ## 3. Build, Run & Verification Commands
 Run all commands from the repository root:
