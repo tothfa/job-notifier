@@ -15,11 +15,12 @@ description: "Scraper adapter architecture, pagination safety, external ID stabi
   - Mind-Diák: `source_code = "minddiak"`, `external_id = "MDK-<id>"`
   - MADS: `source_code = "mads"`, `external_id = "MADS-<id>"`
   - MŰISZ: `source_code = "muisz"`, `external_id = "MUISZ-<id>"`
+  - WHC Student: `source_code = "whc"`, `external_id = "WHC-<id>"`
 
 ## 2. Defensive Scraping & Pagination Safety
 - Do not rely on volatile or generated CSS hash classes; use semantic HTML elements, stable URL regex patterns, JSON-LD (`application/ld+json`), SSR tags (`app-job-list-item`), or REST API payloads.
 - Enforce bounded pagination (`max_pages`), track visited URLs/IDs (`seen_urls`, `visited_pages`, `seen_ids`) to detect pagination loops, and keep inter-page request delays (`0.2s`).
-- Validate next-page URLs against trusted hostnames and ports (`web-api.melodiak.hu`, `mads.hu` on port `None` or `443`) before following pagination links.
+- Validate next-page URLs against trusted hostnames and ports (`web-api.melodiak.hu`, `mads.hu`, `whc.hu` on port `None` or `443`) before following pagination links.
 - Maintain per-scraper `try/except` isolation in `scrape_cycle()` so an HTTP or parsing failure in one source never prevents the remaining scrapers, `process_new_jobs()`, or `cleanup_expired_jobs()` from executing.
 
 ## 3. Hungarian Normalization (`JobNormalizer`)

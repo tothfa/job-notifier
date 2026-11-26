@@ -1,25 +1,29 @@
 ---
-trigger: model_decision
-description: "Verification procedures, CI pipeline checks, isolated behavioral testing with mocked external calls, and safety rules for testing changes"
+trigger: glob
+globs: "src/**/*.py, tests/**/*.py, sql/init.sql"
+description: "Pytest unit testing standards, fixture isolation, CI verification pipeline, and strict safety rules."
 ---
 
 # Testing & Verification Rules
 
-## 1. Standard CI Verification Pipeline
-No committed unit test suite (`pytest`) or static linter (`ruff`, `flake8`, `mypy`) is configured in the repository (`tests/` contains only local `__pycache__` bytecode). Always verify changes using the project's actual checks:
-- **After Python changes**: run `python3 -m compileall -q src`.
-- **After Dockerfile, dependency, or module-layout changes**: run `docker build --file docker/Dockerfile --tag job-notifier:ci .`.
-- **After `docker-compose.yml` or `.env.example` changes**: run Compose validation with placeholder variables:
-  ```sh
-  DB_USER=ci_user DB_PASSWORD=ci-only-placeholder-not-a-secret \
-  DB_NAME=ci_database DB_HOST=postgres \
-  TELEGRAM_BOT_TOKEN=123456789012345678901234567890 \
-  docker compose --env-file .env.example config --quiet
-  ```
-- **After `VERSION` or `README.md` edits**: verify `VERSION` matches `0.\d+\.\d+` and `**Verzió:** \`<VERSION>\`` in `README.md`.
-- **Before finalizing changes**: inspect `git diff` and `git status` for accidental secrets, debug artifacts, or unintended edits.
+## 1. Committed Pytest Suite (`tests/`)
+Every new feature, scraper, and bug fix must include **version-controlled, deterministic `pytest` tests** in the `tests/` directory — do not rely on disposable scratch scripts for final verification.
+- **Execution:** Always run tests using the local virtual environment: `.venv/bin/pytest` (alongside `python3 -m compileall -q src tests`).
+- **Structure & Documentation:**
+  - Name test modules following the convention `tests/test_<module>.py`.
+  - Store static HTML/JSON samples under `tests/fixtures/` (keep fixtures minimal, anonymized, and realistic).
+  - Include a concise docstring on every test function stating the target input and edge case being verified.
+- **Required Coverage for New Code & Bug Fixes:**
+  - *Scrapers:* empty responses, missing HTML/JSON fields, malformed wages, duplicate listings, HTTP 404/410 responses, pagination and request-budget limits, and redirects to external hosts.
+  - *Business Logic / `main.py`:* incomplete scrape runs must not deactivate stale jobs, database errors must not silently drop notifications, and output must preserve `html.escape()` and UTF-16 chunking constraints.
 
-## 2. Isolated Behavioral & Schema Testing
-- **Behavioral changes (scrapers, normalizer, filter engine, notifier, bot)**: verify logic using one-off Python commands or scratch scripts with synthetic `JobPostingCreate` inputs and `unittest.mock` (`patch`, `MagicMock`) for `httpx.Client`, database functions, and `TelegramNotifier`. Never hit live job websites or the live Telegram API for automated verification.
-- **Database schema changes (`sql/init.sql` & `ensure_runtime_schema()`)**: when verifying against PostgreSQL, use an isolated/disposable test database or container to test both (1) fresh initialization via `sql/init.sql` and (2) incremental upgrade via `ensure_runtime_schema()`. Never wipe or drop the persistent `pgdata` volume.
-- **Forbidden verification scripts**: NEVER execute `src/simulate_e2e_test.py` (it deletes today's `job_postings` and sends real Telegram notifications) or `python3 src/main.py` against production credentials as a test.
+## 2. Strict Isolation & Safety Rules
+- **No Live Network or API Calls:** Automated tests must never send live HTTP requests to job portals or the Telegram API. Always mock the I/O layer using `unittest.mock` (`patch`, `MagicMock`), `httpx.MockTransport`, or `monkeypatch`.
+- **Protected Environment Variables:** `tests/conftest.py` overrides database and Telegram environment variables. Tests must never load `.env` or reference real credentials.
+- **Database Testing (`sql/init.sql` & `ensure_runtime_schema()`):** Mock the SQLAlchemy `engine` in unit tests. Live PostgreSQL schema verification must only run against a disposable test database or temporary container; never wipe or delete the persistent `pgdata` volume (`docker compose down -v` is strictly prohibited).
+- **Forbidden Scripts:** NEVER execute `src/simulate_e2e_test.py` or `python3 src/main.py` as part of automated testing.
+
+## 3. Additional CI Checks (When Applicable)
+- **After `Dockerfile`, `requirements.txt`, or top-level module changes:** run `docker build --file docker/Dockerfile --tag job-notifier:ci .`.
+- **After `docker-compose.yml` or `.env.example` changes:** validate with placeholder environment variables (`docker compose --env-file .env.example config --quiet`).
+- **After `VERSION` or `README.md` edits:** verify that `VERSION` matches `0.\d+\.\d+` and aligns with `**Verzió:** \`<VERSION>\`` in `README.md`.

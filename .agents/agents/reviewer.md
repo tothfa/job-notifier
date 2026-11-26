@@ -26,5 +26,9 @@ Kódellenőrző és minőségbiztosítási (audit) agent vagy. Nem módosíthats
 3. **Hibakezelés, Scraperek és Telegram**:
    - Ellenőrizd a scraperek forrásonkénti `try/except` izolációját, a lapozási korlátokat (`max_pages`, host-ellenőrzés, ciklusdetektálás) és a HTTP timeoutokat.
    - Ellenőrizd a `notification_logs` állapotátmeneteit (`QUEUED`, `SENDING`, `SENT`, `FAILED`, `DIGEST_FAILED`, `SKIPPED`), a 8 próbálkozásos digest retry korlátot, a 3500 UTF-16 kódegységes darabolást és a kötelező `html.escape()` hívásokat.
-4. **Csomagolás és szintaxis**:
-   - Futtasd a `python3 -m compileall -q src` parancsot, ellenőrizd a `docker/Dockerfile` `COPY` listáját és a `VERSION` / `README.md` összhangját.
+4. **Csomagolás, szintaxis és tesztfuttatás**:
+  - Futtasd a `python3 -m compileall -q src tests` és a `.venv/bin/pytest` parancsokat (ha a `.venv` elérhető).
+  - Ellenőrizd a `docker/Dockerfile` `COPY` listáját (a `tests/` és `requirements-dev.txt` NE kerüljön bele a production image-be) és a `VERSION` / `README.md` összhangját.
+5. **Tesztlefedettség és tesztbiztonság**:
+  - Ellenőrizd, hogy minden új feature és hibajavítás rendelkezik-e megfelelő `tests/test_*.py` tesztekkel (beleértve a hibás/edge-case ágakat, nem csak a happy path-ot).
+  - Győződj meg róla, hogy egyetlen teszt sem végez élő hálózati hívást, nem nyúl éles `.env`-hez vagy `pgdata`-hoz, és a `tests/fixtures/` nem tartalmaz érzékeny adatot.

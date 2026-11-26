@@ -13,7 +13,7 @@
 - `src/config.py`: Import-time `Settings` (`.env`) and `URL.create()` PostgreSQL connection URL.
 - `src/schemas.py`: `JobPostingCreate` Pydantic v2 model with SHA-256 `fingerprint` (`source_code:external_id`).
 - `src/database.py`: Shared SQLAlchemy `engine`, `ensure_runtime_schema()`, job upserts, stale deactivation (`deactivate_stale_jobs`), retention cleanup (`cleanup_expired_jobs`), saved filters, digest claims, advisory locks, and `bot_state` offset storage.
-- `src/scrapers/`: `BaseScraper` (`base.py`) and 5 adapters (`schonherz.py`, `melodiak.py`, `minddiak.py`, `mads.py`, `muisz.py`).
+- `src/scrapers/`: `BaseScraper` (`base.py`) and 6 adapters (`schonherz.py`, `melodiak.py`, `minddiak.py`, `mads.py`, `muisz.py`, `whc.py`).
 - `src/services/normalizer.py`: `JobNormalizer` for Hungarian wages, cities, and remote detection.
 - `src/services/filter_engine.py`: `FilterEngine` matching, instant alerts/retries, and daily digest orchestration.
 - `src/services/notifier.py`: `TelegramNotifier` Bot API HTTP client, HTML escaping, and 3500 UTF-16 unit digest chunking.
@@ -21,18 +21,20 @@
 - `sql/init.sql`: Fresh-volume DDL (tables `sources`, `job_postings`, `saved_filters`, `notification_logs`, `bot_state`, indexes, and view `v_source_statistics`).
 - `docker/Dockerfile`, `docker-compose.yml`: Non-root (`appuser`, UID 10001) container build and Compose stack.
 - `.github/workflows/ci.yml`, `VERSION`, `README.md`, `.env.example`: CI workflow, release version (`0.x.y`), docs, env template.
-- Local/untracked files outside production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (git-ignored tooling), `tests/` (only cached `__pycache__`, no committed test sources).
+- Local/untracked files outside production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (git-ignored tooling), `tests/` (- `requirements-dev.txt`, `pyproject.toml`: Developer test dependencies (`pytest`) and test configuration (`pythonpath = [“src”]`).
+- `tests/`: Committed `pytest` unit and behavioural test suite (`conftest.py`, `test_*.py`, `fixtures/`).
+- Local/untracked files outside the production image: `src/simulate_e2e_test.py` (untracked, destructive), `src/discover.py`, `src/inspect_targets.py`, `src/.github/` (tools ignored by Git)).
 
 ## 3. Build, Run & Verification Commands
 Run all commands from the repository root:
 
 ```sh
-# Local virtualenv setup
-python3 -m venv .venv && . .venv/bin/activate && python3 -m pip install -r requirements.txt
+# Local virtualenv setup (production + test dependencies)
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 
-# CI syntax check & production Docker image build
-python3 -m compileall -q src
-docker build --file docker/Dockerfile --tag job-notifier:ci .
+# Unit & behavioral tests (offline, mocked I/O) + syntax check
+python3 -m compileall -q src tests
+.venv/bin/pytest
 
 # Non-destructive Docker Compose validation (without printing secrets or overwriting .env)
 DB_USER=ci_user DB_PASSWORD=ci-only-placeholder-not-a-secret \
@@ -60,4 +62,4 @@ docker compose down
 - **No live runs for routine checks**: Do not start `python3 src/main.py` or `docker compose up` just to verify syntax, schema, or documentation edits.
 - **Protect `pgdata`**: Never run `docker compose down -v` or delete `pgdata` during ordinary validation.
 - **Keep artifacts & metadata synced**: Synchronize `VERSION` (`0.x.y`) with `**Verzió:**` in `README.md`; update the explicit top-level `COPY src/*.py` list in `docker/Dockerfile` whenever adding top-level modules under `src/`.
-- **Honest verification**: No unit test runner (`pytest`), linter (`ruff`, `flake8`), or type checker (`mypy`) is configured in the repo; never claim unexecuted tools passed.
+- **Mandatory & honest verification**: For any changes to business logic, scrapers, filters or databases, you must write or update `pytest` tests in the `tests/` folder and run the `.venv/bin/pytest` command. Never claim that a test has run if the command has not actually been executed (linters such as `ruff`/`mypy` are still not configured).
