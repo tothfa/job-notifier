@@ -52,17 +52,38 @@ Telegram felhasználó ← Bot értesítő ← FilterEngine (Szűrés)
 
 ## Állások életciklus-kezelése és adatbázis
 
-- **Hiányos letöltés elleni védelem (`last_scrape_complete`):** A `BaseScraper` minden futás elején `last_scrape_complete = False` értékkel indul, és `fetch_jobs()` csak teljes, hiba-, karbantartási oldal- és lapozási csonkolás nélküli bejárás végén állítja `True`-ra (pl. `WhcScraper` esetén a teljes AJAX listázás `listing_complete` eredményétől függően, `MindDiakScraper` esetén `bool(jobs)` alapján). Ha a jelző `False`, a `scrape_cycle()` kihagyja a forráshoz tartozó elavult hirdetések inaktiválását.
-- **Automatikus deaktiválás (`deactivated_at`) és arány-védelem:** Teljes körű letöltés után a `deactivate_stale_jobs()` a 120 perces türelmi időn (`grace_minutes=120`) túl nem látott aktív hirdetéseket inaktívvá teszi (`is_active = FALSE`, `deactivated_at` beállítása), a hozzájuk tartozó függő (`QUEUED`, `FAILED`) `notification_logs` sorokat pedig `SKIPPED` állapotba állítja. Ha az adatbázisban legalább 5 aktív hirdetés szerepel az adott forrásnál, de a begyűjtött egyedi állások száma ezek kevesebb mint 50%-a, az arány-védelem kihagyja az inaktiválást.
-- **Újraaktiválás:** Ha egy korábban inaktivált állás később újra megjelenik a forrásoldalon, a `save_scraped_jobs()` (`ON CONFLICT (fingerprint) DO UPDATE`) visszaállítja az `is_active = TRUE` és `deactivated_at = NULL` értékeket, és frissíti a `last_seen_at` időbélyeget anélkül, hogy duplikált új-értesítést küldene.
-- **Utólagos részletoldal-gazdagítás (`details_fetched`, `enriched_transition`):** A `WhcScraper` (`src/scrapers/whc.py`) a teljes AJAX listázás mellett példányszintű TTL-cache-t használ, és ciklusonként legfeljebb `MAX_DETAIL_FETCHES_PER_CYCLE = 40` részletoldalt kér le. A keret kimerülésekor vagy átmeneti lekérési hiba esetén a fennmaradó kártyák az alapadatokkal és `details_fetched = FALSE` jelzővel mentődnek (HTTP 404/410 válasz esetén a lejárt hirdetés kimarad). A későbbi ciklusokban a már gazdagított (`details_fetched = TRUE`) rekordok adatai védve maradnak a részletadat nélküli felülírástól; amikor pedig egy `details_fetched = FALSE` állás először kap részletadatokat, az `enriched_transition` jelző alapján a `FilterEngine` újraértékeli a szűrőkhöz (a `notification_logs` egyediségének megőrzésével).
-- **90 napos automatikus adattakarítás (`cleanup_expired_jobs`):** Minden `scrape_cycle()` végén lefutó karbantartás véglegesen törli azokat az inaktív hirdetéseket (`is_active = FALSE`), amelyeknél `COALESCE(deactivated_at, last_seen_at)` régebbi 90 napnál (`retention_days=90`), `ON DELETE CASCADE` módon törölve a régi értesítési naplókat is — kivéve azokat a rekordokat, amelyekhez aktív `SENDING` állapotú kézbesítés tartozik.
-- **`v_source_statistics` adatbázis-nézet:** A `sql/init.sql` és az `ensure_runtime_schema()` által is karbantartott statisztikai nézet forrásonként összesíti az állásállományt (Adminerben és elemzésekhez):
-  - `source_id`, `source_code`, `source_name`: a forrás azonosítói és megnevezése;
-  - `active_jobs_count`: az aktív (`is_active = TRUE`) hirdetések darabszáma;
-  - `expired_jobs_count`: az inaktív (`is_active = FALSE`) hirdetések darabszáma;
-  - `avg_hourly_wage`: az aktív, órabérrel rendelkező hirdetések kerekített átlagos minimum órabére (`INT`);
-  - `last_scraped_at`: a forrás utolsó sikeres mentésének időpontja.
+```text
+Új találat ──▶ Upsert (job_postings) ──▶ Aktív (is_active=TRUE)
+                 │        ▲                   │
+ új vagy         │        │ újra megjelenik   │ nem látszik > 120 percig
+ details_fetched │        │ (is_active=TRUE)  │ (teljes futás + arány-védelem OK)
+ FALSE ──▶ TRUE  │        │                   ▼
+                 ▼        └────────────── Inaktív (is_active=FALSE, deactivated_at)
+           FilterEngine                       ├──▶ függő értesítések ──▶ SKIPPED
+      (értesítés / újraértékelés)             └──▶ 90 nap után ──▶ Végleges törlés
+                                                                   (cleanup_expired_jobs)
+```
+
+1. **Bekerülés és frissítés (`job_postings`):**
+   A `save_scraped_jobs()` a `fingerprint` (`SHA-256(source_code:external_id)`) alapján `ON CONFLICT (fingerprint) DO UPDATE` művelettel menti a hirdetéseket, így az ismételt bejárások nem hoznak létre duplikátumot: `first_seen_at` megmarad, `last_seen_at` pedig frissül. Ha egy korábban lejárt állás újra felbukkan a forrásoldalon, az upsert automatikusan újraaktiválja (`is_active = TRUE`, `deactivated_at = NULL`), és mivel nem számít új beszúrásnak (`is_new = FALSE`), nem generál felesleges duplikált értesítést.
+
+2. **Kétlépcsős részletoldal-gazdagítás és újraértékelés (pl. WHC Student):**
+   A `WhcScraper` (`src/scrapers/whc.py`) a teljes lista mellett külön részletoldalakról gyűjti be a pontos bért, várost és leírást. Hogy egy 10 perces ciklus ne küldjön több száz kérést egyszerre, példányszintű TTL-cache-t használ (6 óra + jitter, max. 1000 bejegyzés), és ciklusonként legfeljebb `MAX_DETAIL_FETCHES_PER_CYCLE = 40` részletoldalt kér le. A keretből kicsúszó vagy átmenetileg nem elérhető kártyák sem maradnak ki: alapadatokkal és `details_fetched = FALSE` jelzővel mentődnek, így élőként látszanak a rendszerben (HTTP 404/410 esetén a már lejárt hirdetés kimarad).
+
+   A `save_scraped_jobs()` gondoskodik róla, hogy egy későbbi részletadat nélküli futás ne írja felül a már gazdagított (`details_fetched = TRUE`) rekordokat. Amikor viszont egy `details_fetched = FALSE` állás először kapja meg a részletoldalát (`FALSE -> TRUE`), az `enriched_transition` jelző alapján a `FilterEngine` újraértékeli a szűrőkhöz, miközben a `notification_logs` egyedisége (`(job_id, filter_id)`) véd a dupla értesítéstől.
+
+3. **Eltűnés utáni automatikus deaktiválás (`deactivated_at`) és védelmi fékek:**
+   Ha egy hirdetés eltűnik a forrásoldalról, három védelmi fék akadályozza meg, hogy átmeneti oldal- vagy hálózati hiba miatt tömegesen lezárjuk az aktív állásokat:
+   - **Teljes futás (`last_scrape_complete`):** a `BaseScraper` minden futás elején `False`-ra állítja, és a scraper csak hiba-, karbantartási oldal- és lapozási csonkolás nélküli bejárás végén billenti `True`-ra. Hiányos futásnál a `scrape_cycle()` kihagyja a deaktiválást.
+   - **50%-os arány-védelem:** teljes futás után is, ha a forrásnak legalább 5 aktív állása van az adatbázisban (`active_count >= 5`), de a scraper az aktív állomány kevesebb mint 50%-át adta vissza, a `deactivate_stale_jobs()` kihagyja a lezárást a csendes portálhibák kivédésére.
+   - **120 perces türelmi idő (`grace_minutes=120`):** csak azokat az aktív hirdetéseket állítja `is_active = FALSE` és `deactivated_at = <időbélyeg>` állapotba, amelyek `last_seen_at` értéke több mint 120 perce nem frissült.
+
+   A deaktivált állásokhoz tartozó függő (`QUEUED`, `FAILED`) `notification_logs` sorok egyúttal `SKIPPED` státuszra váltanak, hogy a felhasználók ne kapjanak már lejárt hirdetést sem napi összefoglalóban, sem hibás küldés újrapróbálásakor.
+
+4. **90 napos automatikus adattakarítás (`cleanup_expired_jobs`):**
+   Minden `scrape_cycle()` végén lefut a `cleanup_expired_jobs(retention_days=90)`, és véglegesen törli azokat az inaktív hirdetéseket, amelyeknél `COALESCE(deactivated_at, last_seen_at)` 90 napnál régebbi (`ON DELETE CASCADE` segítségével a hozzájuk tartozó régi naplókat is). Azokat a rekordokat békén hagyja, amelyekhez éppen folyamatban lévő (`SENDING`) kézbesítés tartozik, így nem szakítja félbe a küldést.
+
+**Áttekintés és diagnosztika (`v_source_statistics`):** A `sql/init.sql` és a futásidejű `ensure_runtime_schema()` által is karbantartott `v_source_statistics` nézet forrásonként (`source_id`, `source_code`, `source_name`) ad gyors állapotképet Adminerben (`http://localhost:8080`) vagy SQL-ből: mutatja az aktív (`active_jobs_count`) és lejárt (`expired_jobs_count`) hirdetések számát, az aktív állások kerekített átlagos minimum órabérét (`avg_hourly_wage`), valamint az utolsó sikeres mentés idejét (`last_scraped_at`).
 
 ## Telepítés és indítás
 
